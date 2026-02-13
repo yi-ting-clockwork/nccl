@@ -21,6 +21,10 @@ static int gInitialized;
 
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 
+// Default activation mask includes both collective and kernel channel events. Can be overridden by setting NCCL_INSPECTOR_EVENT_MASK environment variable to a different value 
+// (e.g. 0x1 for only collectives, 0x2 for only kernel channels -- see profiler.h for bit definitions).
+static const int defaultEActivationMask = ncclProfileColl | ncclProfileKernelCh;
+
 
 /*
  * Description:
@@ -83,9 +87,8 @@ static uint64_t inspectorRecordEventTrace(struct inspectorEventTraceInfo* evtTra
  *   ncclResult_t - success or error code.
  *
  */
-__hidden ncclResult_t inspectorPluginInit(void** context, uint64_t commHash,
-                                          int* eActivationMask,
-                                          const char* commName,
+__hidden ncclResult_t inspectorPluginInit(void** context, int* eActivationMask,
+                                          const char* commName, uint64_t commHash,
                                           int nNodes, int nranks, int rank,
                                           ncclDebugLogger_t logfn) {
   inspectorResult_t res = inspectorSuccess;
@@ -97,7 +100,7 @@ __hidden ncclResult_t inspectorPluginInit(void** context, uint64_t commHash,
     res = inspectorGlobalInit(rank);
     if (res != inspectorSuccess) {
       INFO_INSPECTOR("Inspector Init Failed %s:%d -> error %d: %s",__FILE__, __LINE__, res,
-           inspectorErrorString(res));
+          inspectorErrorString(res));
       gInitialized = 0;
       pthread_mutex_unlock(&gLock);
       return ncclSuccess;
@@ -106,16 +109,20 @@ __hidden ncclResult_t inspectorPluginInit(void** context, uint64_t commHash,
   pthread_mutex_unlock(&gLock);
 
   res = inspectorAddComm((struct inspectorCommInfo **)context,
-                         commName, commHash,
-                         nNodes, nranks, rank);
+                        commName, commHash,
+                        nNodes, nranks, rank);
   if (res != inspectorSuccess) {
     INFO_INSPECTOR("%s:%d -> error %d: %s", __FILE__, __LINE__, res,
-                   inspectorErrorString(res));
+                  inspectorErrorString(res));
     return ncclSuccess;
   }
-  *eActivationMask = ncclProfileColl | ncclProfileKernelCh;
-  INFO(NCCL_INIT, "PROFILER/Plugin: init commName: %s commHash: %lu nranks: %d rank: %d",
-       commName ? commName : "", commHash, nranks, rank);
+
+  // Read activation mask from environment variable and override default if set
+  const char* str = getenv("NCCL_INSPECTOR_EVENT_MASK");
+  *eActivationMask = str ? atoi(str) : defaultEActivationMask;
+  
+  INFO(NCCL_INIT, "PROFILER/Plugin: init commName: %s commHash: %lu nranks: %d rank: %d eActivationMask: 0x%x",
+      commName ? commName : "", commHash, nranks, rank, *eActivationMask);
   return ncclSuccess;
 }
 
@@ -191,7 +198,7 @@ inspectorResult_t inspectorPluginCollInfoDeRefSafe(struct inspectorCollInfo *col
  *
  *   struct inspectorCollInfo **collInfo - pointer to output
  *   collective info struct.
- *   ncclProfilerEventDescr_t *eDescr - event descriptor.
+ *   ncclProfilerEventDescr_v4_t *eDescr - event descriptor.
  *
  * Output:
  *   collInfo is set to the new collective info struct.
@@ -200,7 +207,7 @@ inspectorResult_t inspectorPluginCollInfoDeRefSafe(struct inspectorCollInfo *col
  *   None.
  */
 static void inspectorPluginCollInfoInit(struct inspectorCollInfo **collInfo,
-                                        ncclProfilerEventDescr_t *eDescr,
+                                        ncclProfilerEventDescr_v4_t *eDescr,
                                         struct inspectorCommInfo *commInfo) {
   struct inspectorCollInfo *collInfoPtr
     = (struct inspectorCollInfo*)calloc(1, sizeof(struct inspectorCollInfo));
@@ -246,7 +253,7 @@ static void inspectorPluginCollInfoInit(struct inspectorCollInfo **collInfo,
  * Input:
  *   struct inspectorKernelChInfo **kernelChInfo - pointer to output
  *   kernel channel info struct.
- *   ncclProfilerEventDescr_t *eDescr - event descriptor.
+ *   ncclProfilerEventDescr_v4_t *eDescr - event descriptor.
  *
  * Output:
  *
@@ -256,7 +263,7 @@ static void inspectorPluginCollInfoInit(struct inspectorCollInfo **collInfo,
  *   None.
  */
 static void inspectorPluginKernelChInfoInit(struct inspectorKernelChInfo **kernelChInfo,
-                                            ncclProfilerEventDescr_t *eDescr) {
+                                            ncclProfilerEventDescr_v4_t *eDescr) {
   if (eDescr->parentObj) {
     uint64_t parentType=*(uint64_t*)eDescr->parentObj;
     if (parentType == ncclProfileColl) {
@@ -287,7 +294,11 @@ static void inspectorPluginKernelChInfoInit(struct inspectorKernelChInfo **kerne
         *kernelChInfo = kernelChInfoPtr;
         inspectorUnlockRWLock(&collInfo->guard);
       }
+    } else {
+      INFO_INSPECTOR("Inspector: KernelChInfo Init: parentType is not ncclProfileColl");
     }
+  } else {
+    INFO_INSPECTOR("Inspector: KernelChInfo Init: parentObj is NULL");
   }
 }
 /*
@@ -301,7 +312,7 @@ static void inspectorPluginKernelChInfoInit(struct inspectorKernelChInfo **kerne
  * Input:
  *   void* context - plugin context.
  *   void** eHandle - pointer to event handle output.
- *   ncclProfilerEventDescr_t* eDescr - event descriptor.
+ *   ncclProfilerEventDescr_v4_t* eDescr - event descriptor.
  *
  * Output:
  *   eHandle is set to the new event structure.
@@ -312,13 +323,22 @@ static void inspectorPluginKernelChInfoInit(struct inspectorKernelChInfo **kerne
  */
 __hidden ncclResult_t inspectorPluginStartEvent(void* context,
                                                 void** eHandle,
-                                                ncclProfilerEventDescr_t* eDescr) {
+                                                ncclProfilerEventDescr_v4_t* eDescr) {
+  INFO_INSPECTOR("Inspector: StartEvent called: type: %d (ncclProfileColl=%d, ncclProfileKernelCh=%d), context=%p, eDescr=%p",
+                eDescr ? eDescr->type : -1, ncclProfileColl, ncclProfileKernelCh, context, eDescr);
   if (context == nullptr || eDescr == nullptr) {
-    INFO(NCCL_INIT, "Profiler/Plugin: context/eDescr NULL for start event %s", __func__);
+    INFO_INSPECTOR("Profiler/Plugin: context/eDescr NULL for start event %s (context=%p, eDescr=%p)", __func__, context, eDescr);
     return ncclSuccess;
   }
   *eHandle = nullptr;
-  if (eDescr->type == ncclProfileColl) {
+  if (eDescr->type == ncclProfileGroup) {
+    // Group events are required for collective events to be sent
+    // We don't track group events, but we need to return a non-null handle
+    // so that NCCL will send us collective events. Use a dummy pointer.
+    static uint64_t dummyGroupHandle = 0xDEADBEEF;
+    *eHandle = (void*)&dummyGroupHandle;
+    INFO_INSPECTOR("Inspector: StartEvent: ncclProfileGroup (dummy handle)");
+  } else if (eDescr->type == ncclProfileColl) {
     struct inspectorCollInfo *collEvent = nullptr;
     struct inspectorCommInfo *commInfoCtx = (struct inspectorCommInfo*)context;
     inspectorPluginCollInfoInit(&collEvent, eDescr, commInfoCtx);
@@ -328,6 +348,7 @@ __hidden ncclResult_t inspectorPluginStartEvent(void* context,
     inspectorPluginKernelChInfoInit(&kernelChEvent, eDescr);
     *eHandle = kernelChEvent;
   } else {
+    INFO_INSPECTOR("Inspector: StartEvent: unknown event type: %d", eDescr->type);
     return ncclSuccess;
   }
   return ncclSuccess;
@@ -358,9 +379,17 @@ __hidden ncclResult_t inspectorPluginStopEvent(void *eHandle) {
 
   if (eHandle == nullptr) {
     INFO(NCCL_INIT,
-         "Profiler/Plugin: Event Handle NULL for start event %s", __func__);
+        "Profiler/Plugin: Event Handle NULL for start event %s", __func__);
     return ncclSuccess;
   }
+  
+  // Check if this is our dummy group handle
+  static uint64_t dummyGroupHandle = 0xDEADBEEF;
+  if (eHandle == (void*)&dummyGroupHandle) {
+    INFO_INSPECTOR("Inspector: StopEvent: ncclProfileGroup (dummy handle)");
+    return ncclSuccess;
+  }
+  
   uint64_t type = *(uint64_t *)eHandle;
   inspectorResult_t res = inspectorSuccess;
 
@@ -411,11 +440,11 @@ __hidden ncclResult_t inspectorPluginStopEvent(void *eHandle) {
         if (commInfo != nullptr) {
           inspectorLockWr(&commInfo->guard);
           inspectorComputeCollBw(commInfo,
-                                 &completedColl,
-                                 completedColl.func);
+                                &completedColl,
+                                completedColl.func);
           memcpy(&commInfo->completedCollInfo,
-                 &completedColl,
-                 sizeof(struct inspectorCompletedCollInfo));
+                &completedColl,
+                sizeof(struct inspectorCompletedCollInfo));
           commInfo->dump = true;
           inspectorUnlockRWLock(&commInfo->guard);
         }
@@ -441,7 +470,7 @@ __hidden ncclResult_t inspectorPluginStopEvent(void *eHandle) {
  * Input:
  *   void* eHandle - event handle.
  *   ncclProfilerEventState_t eState - event state.
- *   ncclProfilerEventStateArgs_t* eStateArgs - event state arguments.
+ *   ncclProfilerEventStateArgs_v4_t* eStateArgs - event state arguments.
  *
  * Output:
  *   Event state is updated as needed.
@@ -452,7 +481,7 @@ __hidden ncclResult_t inspectorPluginStopEvent(void *eHandle) {
  */
 __hidden ncclResult_t inspectorPluginRecordEventState(void* eHandle,
                                                       ncclProfilerEventState_t eState,
-                                                      ncclProfilerEventStateArgs_t* eStateArgs) {
+                                                      ncclProfilerEventStateArgs_v4_t* eStateArgs) {
   if (eHandle == nullptr || eStateArgs == nullptr)
     return ncclSuccess;
 
@@ -483,7 +512,7 @@ __hidden ncclResult_t inspectorPluginRecordEventState(void* eHandle,
   return ncclSuccess;
 }
 
-ncclProfiler_t ncclProfiler_v5 = {
+ncclProfiler_v4_t ncclProfiler_v4 = {
   "Inspector",
   inspectorPluginInit,
   inspectorPluginStartEvent,
